@@ -1,81 +1,85 @@
 name: cleanup-tmp
 on:
+  push:
+    branches: ['**']
+    paths:
+      - 'tmp/*.scripting'
+      - '.github/workflows/cleanup-tmp.yml'
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
 permissions:
   contents: write
 concurrency:
-  group: cleanup-tmp
+  group: cleanup-tmp-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   cleanup:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          ref: ${{ github.ref }}
       - name: Remove expired tmp files
         shell: bash
         run: |
           set -euo pipefail
-          TTL=$(cat tmp/.ttl 2>/dev/null || echo 1)
-          TTL_MS=$(( TTL * 60000 ))
-          remove_expired() {
+          export LC_ALL=C
+          [[ "$GITHUB_REF" == refs/heads/* ]] || exit 0
+          shopt -s nullglob
+          deadline=$(( SECONDS + 600 ))
+          failed_pushes=0
+          while :; do
+            # 不从触发事件的旧提交做清理；等待或推送失败后重新核对最新分支。
+            git fetch --no-tags --depth=1 origin "$GITHUB_REF"
+            git reset --hard FETCH_HEAD
+            [[ -d tmp && ! -L tmp ]] || exit 0
+            legacy_ttl_ms=0
+            if [[ -f tmp/.ttl && ! -L tmp/.ttl ]]; then
+              ttl=$(<tmp/.ttl)
+              if [[ $ttl =~ ^[[:space:]]*([1-9][0-9]{0,8})[[:space:]]*$ ]]; then
+                legacy_ttl_ms=$(( BASH_REMATCH[1] * 60000 ))
+              fi
+            elif [[ ! -e tmp/.ttl && ! -L tmp/.ttl ]]; then
+              legacy_ttl_ms=60000
+            fi
             now_ms=$(( $(date +%s) * 1000 ))
+            earliest=0
             for f in tmp/*.scripting; do
-              [ -e "$f" ] || continue
-              name=$(basename "$f")
-              ts=${name%%_*}
-              case "$ts" in
-                ''|*[!0-9]*) continue ;;
-              esac
-              age_ms=$(( now_ms - ts ))
-              if [ "$age_ms" -ge "$TTL_MS" ]; then
-                git rm -q "$f" || rm -f "$f"
-                echo "removed $f (age_ms=$age_ms, ttl_ms=$TTL_MS)"
+              [[ -f "$f" && ! -L "$f" ]] || continue
+              name=${f##*/}
+              if [[ $name =~ ^v2_([1-9][0-9]{12})_[0-9a-z]{12}\.scripting$ ]]; then
+                expires=${BASH_REMATCH[1]}
+              elif (( legacy_ttl_ms > 0 )) && [[ $name =~ ^([1-9][0-9]{12})_[0-9A-Za-z]{1,6}\.scripting$ ]]; then
+                expires=$(( BASH_REMATCH[1] + legacy_ttl_ms ))
+              else
+                continue
+              fi
+              if (( expires <= now_ms )); then
+                git rm -q -- "$f"
+              elif (( earliest == 0 || expires < earliest )); then
+                earliest=$expires
               fi
             done
-          }
-          # 1) 先删掉已过期文件
-          remove_expired
-          # 2) 若还有未过期文件，算最早到期时刻，睡到点再删（到点即删，不依赖 cron 轮询）
-          now_ms=$(( $(date +%s) * 1000 ))
-          earliest=99999999999999
-          for f in tmp/*.scripting; do
-            [ -e "$f" ] || continue
-            name=$(basename "$f")
-            ts=${name%%_*}
-            case "$ts" in
-              ''|*[!0-9]*) continue ;;
-            esac
-            exp=$(( ts + TTL_MS ))
-            if [ "$exp" -gt "$now_ms" ] && [ "$exp" -lt "$earliest" ]; then
-              earliest=$exp
+            if ! git diff --cached --quiet; then
+              git -c user.name="script-manager-cleanup" -c user.email="actions@users.noreply.github.com" commit -m "chore: cleanup expired tmp share files"
+              if git push origin "HEAD:$GITHUB_REF"; then
+                failed_pushes=0
+                continue
+              fi
+              failed_pushes=$(( failed_pushes + 1 ))
+              if (( failed_pushes >= 3 )); then
+                echo "cleanup push failed after 3 attempts"
+                exit 1
+              fi
+              sleep 3
+              continue
             fi
+            (( earliest > 0 )) || exit 0
+            sleep_s=$(( (earliest - now_ms + 999) / 1000 ))
+            (( sleep_s <= deadline - SECONDS )) || exit 0
+            # 睡眠中也可能有更早到期的新包，最多 30 秒重新获取一次最新分支。
+            (( sleep_s <= 30 )) || sleep_s=30
+            sleep "$sleep_s"
           done
-          if [ "$earliest" -ne 99999999999999 ]; then
-            sleep_s=$(( (earliest - now_ms) / 1000 + 1 ))
-            if [ "$sleep_s" -le 600 ]; then  # 最多睡 10 分钟，避免长时间占用 runner；更长的交给 cron 兜底
-              echo "sleeping ${sleep_s}s until first expiry"
-              sleep "$sleep_s"
-              remove_expired
-            fi
-          fi
-          git add -A
-          git diff --cached --quiet && exit 0
-          # 提交并推送；并发/远程有更新时先拉取再重试（最多 3 次），避免 push 失败导致文件残留
-          for i in 1 2 3; do
-            if git -c user.name="script-manager-cleanup" -c user.email="actions@users.noreply.github.com" commit -m "chore: cleanup expired tmp share files"; then
-              :
-            fi
-            if git push; then
-              exit 0
-            fi
-            echo "push attempt $i failed, rebasing and retrying..."
-            sleep 5
-            git pull --rebase --autostash || true
-          done
-          echo "push failed after 3 attempts"
-          exit 1
